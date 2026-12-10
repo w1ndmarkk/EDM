@@ -54,6 +54,9 @@ jobs:
   # .deb (Ubuntu 22.04+, Debian 12+) and .rpm (Fedora, RHEL 10 with EPEL). Built on the oldest supported Ubuntu, so
   # the program runs with its C library and every newer one. RHEL 9 has no WebKitGTK 4.1, which Tauri 2 needs.
   linux:
+    # On hold (2026-12-10): the packages do not build yet and need a live Linux test first. Remove this line to
+    # turn the job back on.
+    if: false
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
