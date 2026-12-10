@@ -2,7 +2,7 @@
 
 <h1 align="center">EDM</h1>
 
-<p align="center">Multi-connection download manager for Windows 10/11 and Linux (64-bit), with a browser extension and video downloads.</p>
+<p align="center">Multi-connection download manager for Windows 10/11 (64-bit), with a browser extension and video downloads.</p>
 
 ## Features
 
@@ -14,14 +14,10 @@
 
 ## Install
 
-1. Download the installer from [Releases](../../releases) and run it:
-   - **Windows:** `EDM_x.y.z_x64-setup.exe` or `.msi`.
-   - **Ubuntu 22.04+, Debian 12+:** `sudo apt install ./EDM_x.y.z_amd64.deb`
-   - **Fedora, RHEL 10 (with EPEL):** `sudo dnf install ./EDM-x.y.z-1.x86_64.rpm`
+1. Download the installer (`EDM_x.y.z_x64-setup.exe` or `.msi`) from [Releases](../../releases) and run it.
 
-   RHEL 9 and its rebuilds are not supported: they have no WebKitGTK 4.1, which the app's window needs.
-   On GNOME the tray icon needs the *AppIndicator* extension; without it EDM keeps running after its window is
-   closed, and starting it again brings the window back.
+   **Linux: coming soon.** `.deb` (Ubuntu 22.04+, Debian 12+) and `.rpm` (Fedora, RHEL 10 with EPEL) packages are
+   in the works and will be released once they have been tested.
 2. On first start EDM offers a guided extension setup for each installed browser (later: *Settings ▸ Browser Extensions*):
    - **Firefox, Zen:** the add-on is signed by Mozilla; *Install* opens it and the browser asks to add it.
      It is also attached to each release as `edm-firefox.xpi`.
@@ -39,7 +35,7 @@ Windows:
 ./scripts/build.ps1         # runs the tests and puts the installers in build/
 ```
 
-Linux (Ubuntu 22.04: `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev rpm`):
+Linux (coming soon, not tested yet; Ubuntu 22.04: `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev rpm`):
 
 ```bash
 bash scripts/fetch-tools.sh                 # downloads yt-dlp, ffmpeg and deno into Tools/linux/
@@ -52,9 +48,11 @@ and replace `Extension-signed/edm-firefox.xpi` (`build.ps1` warns while they dif
 
 ## Türkçe
 
-Windows 10/11 ve Linux için çok bağlantılı indirme yöneticisi. Tarayıcı indirmelerini devralır, sayfalardaki videoları ve YouTube oynatma listelerini indirir; arayüz Türkçe.
+Windows 10/11 için çok bağlantılı indirme yöneticisi. Tarayıcı indirmelerini devralır, sayfalardaki videoları ve YouTube oynatma listelerini indirir; arayüz Türkçe.
 
-Kurulum dosyasını [Releases](../../releases) sayfasından indirip çalıştırın. İlk açılışta EDM, kurulu her tarayıcı için eklenti kurulumunda yol gösterir: Firefox ve Zen'de imzalı eklenti tek tıkla kurulur; Chrome, Chromium, Edge, Brave ve Vivaldi'de eklenti Geliştirici modunda bir klasörden yüklenir. Linux'ta Ubuntu 22.04+ için `.deb`, Fedora ve RHEL 10 (EPEL ile) için `.rpm` paketi vardır.
+Kurulum dosyasını [Releases](../../releases) sayfasından indirip çalıştırın. İlk açılışta EDM, kurulu her tarayıcı için eklenti kurulumunda yol gösterir: Firefox ve Zen'de imzalı eklenti tek tıkla kurulur; Chrome, Chromium, Edge, Brave ve Vivaldi'de eklenti Geliştirici modunda bir klasörden yüklenir.
+
+**Linux: yakında.** Ubuntu 22.04+ için `.deb`, Fedora ve RHEL 10 (EPEL ile) için `.rpm` paketleri hazırlanıyor; test edildikten sonra yayınlanacak.
 
 ## License
 
