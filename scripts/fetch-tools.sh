@@ -62,9 +62,9 @@ if [ "$force" = 1 ] || [ ! -x "$tools/ffmpeg" ]; then
     ffmpeg_url="$FFMPEG_URL"
     ffmpeg_file="$(basename "$ffmpeg_url")"
   else
-    # The newest release branch (ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz), not the daily "master" snapshot.
+    # The newest release branch (ffmpeg-n9.1-34-g0cad0744d7-linux64-gpl-9.1.tar.xz), not the daily "N-" snapshot.
     ffmpeg_file="$(curl -fsSL --retry 3 "$ffmpeg_sums" | awk '{ f = $2; sub(/^\*/, "", f); print f }' \
-      | grep -E "^ffmpeg-n[0-9.]+-latest-$ffmpeg_arch-gpl-[0-9.]+\.tar\.xz$" | sort -V | tail -1)"
+      | grep -E "^ffmpeg-n[0-9.]+-[^ ]*-$ffmpeg_arch-gpl-[0-9.]+\.tar\.xz$" | sort -V | tail -1)"
     [ -n "$ffmpeg_file" ] || { echo 'no ffmpeg release build found' >&2; exit 1; }
     ffmpeg_url="$ffmpeg_base/$ffmpeg_file"
   fi

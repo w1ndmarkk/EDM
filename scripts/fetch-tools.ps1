@@ -1,7 +1,7 @@
 # Downloads the yt-dlp, ffmpeg and deno binaries that get bundled into the installer (into Tools\).
 # Sources (all verified against the published SHA-256):
 #   yt-dlp : https://github.com/yt-dlp/yt-dlp/releases          (yt-dlp.exe)
-#   ffmpeg : https://www.gyan.dev/ffmpeg/builds                 (release "essentials", static win64, GPL)
+#   ffmpeg : https://github.com/BtbN/FFmpeg-Builds/releases     (newest release branch, static win64, GPL)
 #   deno   : https://github.com/denoland/deno/releases          (deno-x86_64-pc-windows-msvc.zip, MIT)
 # Override with $env:YTDLP_URL / $env:FFMPEG_ZIP_URL (and *_SHA256_URL) to use other builds,
 # e.g. an LGPL ffmpeg if you distribute builds and want to avoid the GPL obligations.
@@ -13,8 +13,8 @@ New-Item -ItemType Directory -Force $tools | Out-Null
 
 $ytdlpUrl = if ($env:YTDLP_URL) { $env:YTDLP_URL } else { 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' }
 $ytdlpSums = if ($env:YTDLP_SHA256_URL) { $env:YTDLP_SHA256_URL } else { 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS' }
-$ffmpegUrl = if ($env:FFMPEG_ZIP_URL) { $env:FFMPEG_ZIP_URL } else { 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' }
-$ffmpegSum = if ($env:FFMPEG_SHA256_URL) { $env:FFMPEG_SHA256_URL } else { "$ffmpegUrl.sha256" }
+$ffmpegBase = 'https://github.com/BtbN/FFmpeg-Builds/releases/latest/download'
+$ffmpegSum = if ($env:FFMPEG_SHA256_URL) { $env:FFMPEG_SHA256_URL } else { "$ffmpegBase/checksums.sha256" }
 # deno: the JavaScript runtime yt-dlp needs for YouTube (https://github.com/yt-dlp/yt-dlp/wiki/EJS).
 $denoUrl = if ($env:DENO_ZIP_URL) { $env:DENO_ZIP_URL } else { 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip' }
 
@@ -53,8 +53,19 @@ if ($Force -or -not (Test-Path $ffmpeg)) {
     Write-Host '-> downloading ffmpeg...'
     $zip = Join-Path $tools 'ffmpeg.zip'
     $unpack = Join-Path $tools '_ffmpeg'
+    if ($env:FFMPEG_ZIP_URL) {
+        $ffmpegUrl = $env:FFMPEG_ZIP_URL
+        $ffmpegName = Split-Path -Leaf $ffmpegUrl
+    } else {
+        # The newest release branch (ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-9.1.zip), not the daily "N-" snapshot.
+        $names = ((& curl.exe -fsSL --retry 3 $ffmpegSum) -split "`n") | ForEach-Object { ($_.Trim() -split '\s+')[-1] } |
+            Where-Object { $_ -match '^ffmpeg-n[0-9.]+-\S*-win64-gpl-[0-9.]+\.zip$' }
+        $ffmpegName = $names | Sort-Object { [version]($_ -replace '^ffmpeg-n(\d+\.\d+(\.\d+)?)-.*$', '$1') } | Select-Object -Last 1
+        if (-not $ffmpegName) { throw 'no ffmpeg release build found' }
+        $ffmpegUrl = "$ffmpegBase/$ffmpegName"
+    }
     Get-File $ffmpegUrl $zip
-    Assert-Hash $zip (Get-ExpectedHash $ffmpegSum '')
+    Assert-Hash $zip (Get-ExpectedHash $ffmpegSum $ffmpegName)
     if (Test-Path $unpack) { Remove-Item -Recurse -Force $unpack }
     Expand-Archive -Path $zip -DestinationPath $unpack
     $exe = Get-ChildItem -Recurse -Path $unpack -Filter ffmpeg.exe | Select-Object -First 1
