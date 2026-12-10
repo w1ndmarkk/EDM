@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["deb", "rpm"],
+    "category": "Network",
+    "resources": {
+      "../Tools/linux/yt-dlp": "tools/yt-dlp",
+      "../Tools/linux/ffmpeg": "tools/ffmpeg",
+      "../Tools/linux/deno": "tools/deno"
+    },
+    "linux": {
+      "deb": {
+        "section": "net"
+      },
+      "rpm": {
+        "release": "1"
+      }
+    }
+  }
+}

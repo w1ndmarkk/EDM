@@ -3,7 +3,6 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -31,7 +30,8 @@ const PROBE_BROKEN_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-const REPORT_INTERVAL: Duration = Duration::from_millis(200);
+/// Progress goes to the app at most this often (the download window shows it as it comes).
+const REPORT_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Shared HTTP client. HTTP/1.1 only, so every Range request gets its own TCP connection
 /// (HTTP/2 would multiplex all segments onto one connection and defeat the acceleration).
@@ -234,7 +234,12 @@ async fn run(sh: Arc<Shared>) -> Result<(), DlError> {
     }
     let can_resume = cfg.resume_total > 0 && !cfg.resume_segments.is_empty() && cfg.part_path.exists();
 
-    let probe = probe(&sh).await?;
+    let probe = match probe(&sh).await {
+        // A bot check now does not make the data already downloaded worthless: the download fails and keeps it
+        // (the check may be over at the next try), instead of going back to the browser without it.
+        Err(DlError::BrowserOnly) if can_resume => return Err(DlError::Failed(DlError::BrowserOnly.to_string())),
+        other => other?,
+    };
     let (total, ranges) = (probe.total_bytes, probe.supports_ranges);
     // Partial data continues only when the server still has the same file; otherwise it starts over.
     let resume = can_resume && ranges && same_file(cfg, &probe);
@@ -257,19 +262,48 @@ async fn run(sh: Arc<Shared>) -> Result<(), DlError> {
     }
 }
 
-/// The file on the server is the one the partial data came from: same size, and the same Last-Modified (or, when
-/// the server sends none, the same ETag). Mirrors of one file often differ in their ETags, less often in the date.
+/// The file on the server is the one the partial data came from: the same size, and the same ETag or the same
+/// Last-Modified. Either one matching is enough (mirrors of one file often differ in their ETags); the file counts
+/// as changed only when what both answers say differs. Neither known: the size decides.
 fn same_file(cfg: &Config, p: &ProbeResult) -> bool {
     if p.total_bytes != cfg.resume_total {
         return false;
     }
-    match (&cfg.resume_last_modified, &p.last_modified) {
-        (Some(a), Some(b)) => a == b,
-        _ => match (&cfg.resume_etag, &p.etag) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        },
+    let pairs = [(&cfg.resume_etag, &p.etag), (&cfg.resume_last_modified, &p.last_modified)];
+    let known: Vec<bool> = pairs.iter().filter_map(|(a, b)| Some(a.as_ref()? == b.as_ref()?)).collect();
+    known.is_empty() || known.contains(&true)
+}
+
+/// Seconds since 1970 of an HTTP date ("Mon, 01 Jan 2024 00:00:00 GMT"); other forms give None.
+fn http_date(s: &str) -> Option<i64> {
+    let p: Vec<&str> = s.split_whitespace().collect();
+    let [_, day, month, year, time, zone] = p.as_slice() else { return None };
+    if *zone != "GMT" {
+        return None;
     }
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let m = MONTHS.iter().position(|x| x == month)? as i64 + 1;
+    let (d, y): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+    let t: Vec<i64> = time.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let [hh, mm, ss] = t.as_slice() else { return None };
+    // Days from the civil date (H. Hinnant's algorithm).
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Last-Modified, unless the server stamps it with the time of the request (download scripts do): such a date
+/// differs on every request and would make every resume start over.
+fn stable_last_modified(last_modified: Option<String>, date: Option<String>) -> Option<String> {
+    let lm = last_modified?;
+    let stamped = match (http_date(&lm), date.as_deref().and_then(http_date)) {
+        (Some(a), Some(b)) => (a - b).abs() <= 10,
+        _ => false,
+    };
+    (!stamped).then_some(lm)
 }
 
 fn busy(status: u16) -> bool {
@@ -312,6 +346,7 @@ async fn probe(sh: &Shared) -> Result<ProbeResult, DlError> {
                 }
             }
         };
+        (sh.sink)(Event::Reconnecting);
         tokio::time::sleep(wait).await;
     }
 }
@@ -344,7 +379,10 @@ fn describe(resp: &reqwest::Response) -> ProbeResult {
         final_url: Some(resp.url().to_string()),
         // A weak ETag ("W/…") does not promise the same bytes.
         etag: header("etag").map(|e| e.trim().to_string()).filter(|e| !e.is_empty() && !e.starts_with("W/")),
-        last_modified: header("last-modified").map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
+        last_modified: stable_last_modified(
+            header("last-modified").map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
+            header("date"),
+        ),
     }
 }
 
@@ -374,6 +412,11 @@ fn open_file(path: &Path, create: bool, preallocate: Option<i64>) -> Result<Arc<
 
 /// NTFS zero-fills everything before a write offset that lies past the valid data length, which stalls the
 /// first write of a far segment for seconds on large files. A sparse file has no such cost.
+/// (Linux file systems make a file grown with `set_len` sparse by themselves.)
+#[cfg(not(windows))]
+fn set_sparse(_file: &File) {}
+
+#[cfg(windows)]
 fn set_sparse(file: &File) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
@@ -385,7 +428,14 @@ fn set_sparse(file: &File) {
     }
 }
 
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(windows)]
 fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = file.seek_write(buf, offset)?;
         if n == 0 {
@@ -530,7 +580,7 @@ async fn run_multi(sh: &Arc<Shared>, file: Arc<File>) -> Result<MultiEnd, DlErro
 const MAX_SEGMENTS: usize = 128;
 /// Received data is written in pieces of this size, or after this long, not once per network read.
 const WRITE_BATCH: usize = 256 * 1024;
-const WRITE_INTERVAL: Duration = Duration::from_millis(200);
+const WRITE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Cuts the unfinished segment with the most left (at least `min` bytes) in two and returns the new segment's index.
 /// The connection downloading the first half stops where its segment now ends.
@@ -773,6 +823,37 @@ mod tests {
         assert_eq!(file_name_from_content_disposition("attachment; filename*=UTF-8''%C3%A7%C4%B1k.zip").as_deref(), Some("çık.zip"));
         assert_eq!(file_name_from_content_disposition("attachment; filename=plain.bin; size=3").as_deref(), Some("plain.bin"));
         assert_eq!(file_name_from_content_disposition("inline"), None);
+    }
+
+    #[test]
+    fn http_dates() {
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(http_date("Mon, 01 Jan 2024 00:00:00 GMT"), Some(1_704_067_200));
+        assert_eq!(http_date("Sat, 29 Feb 2024 12:30:05 GMT"), Some(1_709_209_805));
+        assert_eq!(http_date("yesterday"), None);
+        let lm = |d: &str| Some(d.to_string());
+        // Stamped with the request time (a download script): not usable to recognise the file.
+        assert_eq!(stable_last_modified(lm("Mon, 01 Jan 2024 00:00:03 GMT"), lm("Mon, 01 Jan 2024 00:00:00 GMT")), None);
+        assert!(stable_last_modified(lm("Mon, 01 Jan 2024 00:00:00 GMT"), lm("Tue, 02 Jan 2024 00:00:00 GMT")).is_some());
+        assert!(stable_last_modified(lm("Mon, 01 Jan 2024 00:00:00 GMT"), None).is_some());
+    }
+
+    #[test]
+    fn recognises_the_same_file() {
+        let mut cfg = Config::new(Url::parse("https://a.example/f").unwrap(), vec![], PathBuf::new(), 1);
+        cfg.resume_total = 100;
+        let probe = |etag: Option<&str>, lm: Option<&str>| ProbeResult {
+            total_bytes: 100, supports_ranges: true, suggested_file_name: None, content_type: None, final_url: None,
+            etag: etag.map(str::to_string), last_modified: lm.map(str::to_string),
+        };
+        assert!(same_file(&cfg, &probe(Some("\"a\""), None)), "nothing to compare: the size decides");
+        cfg.resume_etag = Some("\"a\"".into());
+        cfg.resume_last_modified = Some("D1".into());
+        assert!(same_file(&cfg, &probe(Some("\"a\""), Some("D2"))), "the ETag matches");
+        assert!(same_file(&cfg, &probe(Some("\"b\""), Some("D1"))), "another mirror, same date");
+        assert!(!same_file(&cfg, &probe(Some("\"b\""), Some("D2"))));
+        assert!(!same_file(&cfg, &probe(None, Some("D2"))));
+        assert!(!same_file(&cfg, &ProbeResult { total_bytes: 101, ..probe(Some("\"a\""), Some("D1")) }));
     }
 
     #[test]

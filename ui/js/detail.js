@@ -18,20 +18,25 @@ const closeWindow = () => TAURI.window.getCurrentWindow().close();
 
 async function init() {
   const b = await invoke('bootstrap');
-  await initI18n(b.lang);
+  await initI18n(b.lang, b.platform);
   settings = b.settings;
   $('#doneIcon').innerHTML = icon('check');
   $('#autoClose').checked = settings.autoCloseDetail;
   $('#autoClose').onchange = (e) => invoke('set_settings', { patch: { autoCloseDetail: e.target.checked } });
   $('#toggleDetails').onclick = () => { showDetails = !showDetails; render(); fit(); };
   $('#doneClose').onclick = closeWindow;
-  $('#doneReveal').onclick = () => invoke('download_action', { ids: [id], action: 'reveal' });
+  // Both close the window at once: the app returns as soon as it has handed the file to the system, and opening it
+  // (or Windows asking which program to use) goes on without this window.
+  $('#doneReveal').onclick = async () => {
+    await invoke('download_action', { ids: [id], action: 'reveal' });
+    closeWindow();
+  };
   $('#doneOpen').onclick = async () => {
     try {
       await invoke('download_action', { ids: [id], action: 'open' });
       closeWindow();
     } catch (e) {
-      // The window stays: the reason is shown, and "Show in Folder" is still there.
+      // The file is gone: the window stays with the reason, and "Show in Folder" is still there.
       $('#doneError').textContent = t('Could not open the file: {0}', String(e));
       $('#doneError').classList.remove('hidden');
       fit();
@@ -84,11 +89,19 @@ function setTitle(text) {
   }
 }
 
+// Updated in place: the numbers change many times a second, and rebuilding the rows would drop a text selection.
 function infoRows(container, rows) {
-  container.innerHTML = '';
-  for (const [k, v, cls] of rows) {
-    container.append(el('div', { class: 'k', text: k }), el('div', { class: 'v selectable ' + (cls || ''), text: v, title: v }));
+  if (container.children.length !== rows.length * 2) {
+    container.innerHTML = '';
+    for (let i = 0; i < rows.length; i++) container.append(el('div', { class: 'k' }), el('div', {}));
   }
+  rows.forEach(([k, v, cls], i) => {
+    const key = container.children[2 * i], val = container.children[2 * i + 1];
+    const className = 'v selectable ' + (cls || '');
+    if (key.textContent !== k) key.textContent = k;
+    if (val.textContent !== v) { val.textContent = v; val.title = v; }
+    if (val.className !== className) val.className = className;
+  });
 }
 
 function statusLine(it) {
@@ -97,6 +110,7 @@ function statusLine(it) {
     return it.stage || t('Receiving data…');
   }
   if (it.state === 'failed') return it.errorMessage || t('Error');
+  if (it.state === 'probing' && it.stage) return it.stage; // the server is asked again
   return stateLabel(it.state);
 }
 
@@ -181,13 +195,21 @@ function renderConnections() {
       rows = [[1, item.receivedBytes, 0, info]];
     }
   } else {
-    rows = item.segments.map((s, i) => {
+    const done = (s) => s.received >= s.end - s.start + 1;
+    // Free connections take over parts of slow segments, so a download can end up with many more segments than
+    // connections. While it runs, the table lists the connections at work (the unfinished segments, in file order);
+    // paused, all of them unless there are more than connections.
+    let segs = item.segments.map((s, i) => ({ s, n: i + 1 }));
+    if (isActive(item.state) || segs.length > settings.segmentCount) {
+      segs = segs.filter((x) => !done(x.s)).sort((a, b) => a.s.start - b.s.start);
+    }
+    rows = segs.map(({ s, n }) => {
       let info;
-      if (s.received >= s.end - s.start + 1) info = t('Completed');
+      if (done(s)) info = t('Completed');
       else if (item.state === 'downloading') info = s.received === 0 ? t('Sending GET…') : t('Receiving data…');
       else if (item.state === 'paused') info = t('Paused');
       else info = stateLabel(item.state);
-      return [i + 1, s.received, s.start, info];
+      return [n, s.received, s.start, info];
     });
   }
   const tbody = $('#conns');

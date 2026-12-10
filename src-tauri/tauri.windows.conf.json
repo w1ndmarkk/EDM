@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["nsis", "msi"],
+    "resources": {
+      "../Tools/yt-dlp.exe": "tools/yt-dlp.exe",
+      "../Tools/ffmpeg.exe": "tools/ffmpeg.exe",
+      "../Tools/deno.exe": "tools/deno.exe"
+    }
+  }
+}

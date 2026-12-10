@@ -103,6 +103,9 @@ pub struct DownloadItem {
     /// it back to the browser.
     #[serde(skip)]
     pub handback: bool,
+    /// File: no connection is receiving data and the downloader is waiting to try again (stage says so).
+    #[serde(skip)]
+    pub reconnecting: bool,
 }
 
 impl Default for DownloadItem {
@@ -139,18 +142,35 @@ impl Default for DownloadItem {
             log: String::new(),
             stage: String::new(),
             handback: false,
+            reconnecting: false,
         }
     }
 }
 
 impl DownloadItem {
-    /// Part file: id based so it stays stable when the name changes.
+    /// Part file: id based so it stays stable when the name changes; it carries this copy's tag
+    /// (`.dm-<tag>-<id>.part`). Downloads started by version 1.3.10 or earlier keep their untagged `.dm-<id>.part`.
     pub fn part_path(&self) -> PathBuf {
-        self.directory.join(format!(".dm-{}.part", self.id))
+        let legacy = self.directory.join(format!(".dm-{}.part", self.id));
+        if legacy.exists() {
+            return legacy;
+        }
+        self.directory.join(format!("{}{}.part", part_prefix(), self.id))
     }
 
     pub fn category(&self) -> FileCategory {
         FileCategory::detect(&self.file_name, self.kind, self.audio_only)
+    }
+
+    /// File downloads: waiting to reconnect (status "Reconnecting…", no speed) or receiving again.
+    pub fn set_reconnecting(&mut self, on: bool) {
+        self.reconnecting = on;
+        if on {
+            self.stage = crate::i18n::t("Reconnecting…");
+            self.speed = 0.0;
+        } else {
+            self.stage.clear();
+        }
     }
 
     pub fn host(&self) -> Option<String> {
@@ -240,6 +260,11 @@ impl FileCategory {
             .find(|c| c.patterns().iter().any(|p| crate::util::wildcard_match(p, &ext)))
             .unwrap_or(Self::Other)
     }
+}
+
+/// Start of this copy's part file names: `.dm-<tag>-`.
+pub fn part_prefix() -> String {
+    format!(".dm-{}-", crate::paths::instance_tag())
 }
 
 /// Lowercase extension without the dot ("" when there is none).

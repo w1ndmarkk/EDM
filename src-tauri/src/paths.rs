@@ -35,6 +35,18 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
+/// Short tag of this copy of the app (from its data folder): put in the names of its part files, so a copy with
+/// another data folder that downloads into the same folder never takes them for its own leftovers.
+pub fn instance_tag() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        // FNV-1a: the same value on every run and Rust version (std's hasher promises neither).
+        let path = data_dir().to_string_lossy().to_lowercase();
+        let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+        format!("{:08x}", hash as u32)
+    })
+}
+
 pub fn bin_dir() -> PathBuf {
     data_dir().join("bin")
 }
@@ -48,7 +60,7 @@ pub fn manifests_dir() -> PathBuf {
     data_dir().join("manifests")
 }
 
-/// Bundled helper binaries (yt-dlp.exe, ffmpeg.exe).
+/// Bundled helper binaries (yt-dlp, ffmpeg, deno; with ".exe" on Windows).
 pub fn bundled_tools_dir() -> PathBuf {
     resource_dir().join("tools")
 }

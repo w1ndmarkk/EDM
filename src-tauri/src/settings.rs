@@ -79,7 +79,7 @@ impl Default for Settings {
             video_container: "mp4".into(),
             video_max_height: 1080,
             auto_start: true,
-            notify_on_complete: true,
+            notify_on_complete: false,
             show_detail_on_start: true,
             auto_close_detail: false,
             capture_types: DEFAULT_CAPTURE_TYPES.into(),

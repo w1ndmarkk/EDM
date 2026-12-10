@@ -7,7 +7,7 @@ const answer = (button) => invoke('prompt_answer', { id: promptId, button, check
 
 (async () => {
   const b = await invoke('bootstrap');
-  await initI18n(b.lang);
+  await initI18n(b.lang, b.platform);
   spec = await invoke('prompt_get', { id: promptId });
   if (!spec) { TAURI.window.getCurrentWindow().close(); return; }
   $('#title').textContent = spec.title;

@@ -1,7 +1,8 @@
 //! All downloads: queue, persistence, speed measurement and the yt-dlp / segmented download tasks.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -67,10 +68,28 @@ pub struct NewDownload {
     pub quiet: bool,
     /// A form's answer: the form's body (base64), sent again with POST.
     pub post_body: Option<String>,
+    /// Starts (or queues) even when "Start new downloads immediately" is off: the user asked for this one now
+    /// (the update installer).
+    pub start_now: bool,
 }
 
 /// Partial data of a paused or failed download is deleted when it is not resumed within this time.
 const STALE_PARTIAL_MS: i64 = 24 * 3600 * 1000;
+
+/// Changes reach the windows at most this long after they happen (several changes in between go out together).
+const EMIT_DELAY: Duration = Duration::from_millis(30);
+/// How often the speed of running downloads is worked out, and over how much of the recent past.
+const SPEED_INTERVAL: Duration = Duration::from_millis(100);
+const SPEED_WINDOW: Duration = Duration::from_secs(2);
+/// A speed needs at least this much history (the first moments of a download show none).
+const SPEED_MIN_SPAN: Duration = Duration::from_millis(300);
+
+/// Bytes per second between the oldest and the newest sample; None while they span too short a time.
+fn window_speed(samples: &VecDeque<(Instant, i64)>) -> Option<f64> {
+    let (&(t0, b0), &(t1, b1)) = (samples.front()?, samples.back()?);
+    let span = t1.duration_since(t0);
+    (span >= SPEED_MIN_SPAN).then(|| ((b1 - b0) as f64 / span.as_secs_f64()).max(0.0))
+}
 
 #[derive(Serialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -101,7 +120,8 @@ struct Inner {
     items: Vec<DownloadItem>,
     tasks: HashMap<Uuid, Task>,
     next_generation: u64,
-    samples: HashMap<Uuid, (i64, Instant)>,
+    /// Recent (time, bytes received) of each running download, for its speed (`measure_speed`).
+    samples: HashMap<Uuid, VecDeque<(Instant, i64)>>,
     video_phase: HashMap<Uuid, VideoPhase>,
     /// YouTube downloads waiting for the deno install prompt / install to finish.
     deno_waiters: Vec<Uuid>,
@@ -133,13 +153,26 @@ pub struct Store {
     settings: Arc<SettingsStore>,
     inner: Mutex<Inner>,
     changed: Notify,
+    /// Something may have changed anywhere (added, removed, user actions): the next emission looks at every item.
+    changed_all: AtomicBool,
+    /// Downloads whose progress or speed changed: the next emission looks only at these. Its own lock, so it can
+    /// be marked while `inner` is held.
+    dirty: Mutex<HashSet<Uuid>>,
     path: PathBuf,
 }
 
 impl Store {
     pub fn new(app: AppHandle, settings: Arc<SettingsStore>) -> Arc<Self> {
         let path = crate::paths::data_dir().join("downloads.json");
-        let store = Arc::new(Self { app, settings, inner: Mutex::new(Inner::default()), changed: Notify::new(), path });
+        let store = Arc::new(Self {
+            app,
+            settings,
+            inner: Mutex::new(Inner::default()),
+            changed: Notify::new(),
+            changed_all: AtomicBool::new(true),
+            dirty: Mutex::new(HashSet::new()),
+            path,
+        });
         store.load();
         store
     }
@@ -148,7 +181,15 @@ impl Store {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Anything may have changed (the list itself, or items the caller does not name).
     fn mark_changed(&self) {
+        self.changed_all.store(true, Ordering::Relaxed);
+        self.changed.notify_one();
+    }
+
+    /// Only this download changed (progress, speed); the list is the same.
+    fn mark_item(&self, id: Uuid) {
+        self.dirty.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
         self.changed.notify_one();
     }
 
@@ -158,14 +199,29 @@ impl Store {
         tauri::async_runtime::spawn(async move {
             // The whole list ("items") goes out when downloads were added, removed or reordered, and now and then
             // so a window that missed something catches up; otherwise only the downloads that changed
-            // ("items-changed"), so a long history is not sent and redrawn several times a second.
+            // ("items-changed"), so a long history is not rebuilt, sent and redrawn several times a second.
             let mut last: Vec<ItemView> = vec![];
+            let mut at: HashMap<Uuid, usize> = HashMap::new();
             let mut since_full = 0u32;
             loop {
                 s.changed.notified().await;
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                let views = s.views();
+                tokio::time::sleep(EMIT_DELAY).await;
+                let all = s.changed_all.swap(false, Ordering::Relaxed);
+                let dirty = std::mem::take(&mut *s.dirty.lock().unwrap_or_else(|e| e.into_inner()));
                 since_full += 1;
+                // Progress of known downloads: only those are looked at.
+                if !all && since_full < 50 && dirty.iter().all(|id| at.contains_key(id)) {
+                    let changed: Vec<ItemView> =
+                        s.views_of(&dirty).into_iter().filter(|v| last[at[&v.id]] != *v).collect();
+                    for v in &changed {
+                        last[at[&v.id]] = v.clone();
+                    }
+                    if !changed.is_empty() {
+                        let _ = s.app.emit("items-changed", &changed);
+                    }
+                    continue;
+                }
+                let views = s.views();
                 if since_full >= 50 || !same_downloads(&views, &last) {
                     since_full = 0;
                     let _ = s.app.emit("items", &views);
@@ -175,6 +231,7 @@ impl Store {
                         let _ = s.app.emit("items-changed", changed);
                     }
                 }
+                at = views.iter().enumerate().map(|(i, v)| (v.id, i)).collect();
                 last = views;
             }
         });
@@ -186,6 +243,49 @@ impl Store {
                 s.tick();
             }
         });
+        let s = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(SPEED_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                s.measure_speed();
+            }
+        });
+    }
+
+    /// Speed of each running download (files and yt-dlp alike): what it received over the last `SPEED_WINDOW`,
+    /// worked out again every `SPEED_INTERVAL`, so the transfer rate and time left move with the download yet
+    /// do not jump with every read.
+    fn measure_speed(&self) {
+        let now = Instant::now();
+        let mut changed: Vec<Uuid> = vec![];
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let mut active = HashSet::new();
+            for item in inner.items.iter_mut().filter(|i| i.state == DownloadState::Downloading) {
+                active.insert(item.id);
+                let samples = inner.samples.entry(item.id).or_default();
+                // A stream that started over counts from zero again: measure afresh.
+                if samples.back().is_some_and(|&(_, bytes)| item.received_bytes < bytes) {
+                    samples.clear();
+                }
+                samples.push_back((now, item.received_bytes));
+                while samples.len() > 2 && now.duration_since(samples[1].0) >= SPEED_WINDOW {
+                    samples.pop_front();
+                }
+                let new = if item.reconnecting { 0.0 } else { window_speed(samples).unwrap_or(item.speed) };
+                if (new - item.speed).abs() > 1.0 {
+                    item.speed = new;
+                    changed.push(item.id);
+                }
+            }
+            inner.samples.retain(|id, _| active.contains(id));
+        }
+        for id in changed {
+            self.mark_item(id);
+        }
     }
 
     // MARK: - Queries
@@ -236,6 +336,12 @@ impl Store {
         }
     }
 
+    fn views_of(&self, ids: &HashSet<Uuid>) -> Vec<ItemView> {
+        let settings = self.settings.get();
+        let inner = self.lock();
+        inner.items.iter().filter(|i| ids.contains(&i.id)).map(|i| Self::view(&settings, i)).collect()
+    }
+
     pub fn item_view(&self, id: Uuid) -> Option<ItemView> {
         let settings = self.settings.get();
         let inner = self.lock();
@@ -275,7 +381,7 @@ impl Store {
         };
         let url = match manifest {
             Some(u) => u,
-            None => Url::parse(&req.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?,
+            None => util::web_url(&req.url)?,
         };
         let settings = self.settings.get();
         // The browser's request headers (when the extension sent them), then the explicit fields; one entry per
@@ -326,7 +432,8 @@ impl Store {
         if req.kind == DownloadKind::Video && !req.cookies.is_empty() {
             item.cookie_file = write_cookie_file(&req.cookies, item.id);
         }
-        if !settings.auto_start {
+        let start = settings.auto_start || req.start_now;
+        if !start {
             // "Start new downloads immediately" is off: it waits, paused, for Resume or Start Queue. Left queued,
             // it would start by itself as soon as another download finished.
             item.state = DownloadState::Paused;
@@ -336,7 +443,7 @@ impl Store {
             let mut inner = self.lock();
             inner.items.insert(0, item);
             inner.save_pending = true;
-            if settings.auto_start {
+            if start {
                 self.pump_queue(&mut inner);
             }
         }
@@ -404,7 +511,7 @@ impl Store {
             it.state = if resumable { DownloadState::Downloading } else { DownloadState::Probing };
             it.error_message = None;
             it.speed = 0.0;
-            it.stage.clear();
+            it.set_reconnecting(false);
             if !resumable {
                 it.received_bytes = 0;
                 it.segments.clear();
@@ -426,15 +533,15 @@ impl Store {
             let Some(idx) = inner.index(id) else { return };
             let item = &mut inner.items[idx];
             match ev {
-                Event::Probe(p) => Self::apply_probe(item, p),
-                // The status says so and the speed drops to zero, instead of a decaying speed with an absurd time left.
-                Event::Reconnecting => {
-                    item.stage = t("Reconnecting…");
-                    item.speed = 0.0;
+                Event::Probe(p) => {
+                    item.set_reconnecting(false); // the server answered
+                    Self::apply_probe(item, p);
                 }
+                // The status says so and the speed drops to zero, instead of a decaying speed with an absurd time left.
+                Event::Reconnecting => item.set_reconnecting(true),
                 Event::Progress(received, segments) => {
-                    if received != item.received_bytes {
-                        item.stage.clear(); // data arrives again
+                    if item.reconnecting && received != item.received_bytes {
+                        item.set_reconnecting(false); // data arrives again
                     }
                     item.received_bytes = received;
                     item.segments = segments;
@@ -444,7 +551,7 @@ impl Store {
                 }
             }
         }
-        self.mark_changed();
+        self.mark_item(id);
     }
 
     fn apply_probe(item: &mut DownloadItem, p: ProbeResult) {
@@ -484,7 +591,7 @@ impl Store {
             }
             inner.tasks.remove(&id);
             let Some(idx) = inner.index(id) else { return };
-            inner.items[idx].stage.clear();
+            inner.items[idx].set_reconnecting(false);
             match result {
                 Ok(()) => {
                     let item = &mut inner.items[idx];
@@ -675,7 +782,7 @@ impl Store {
                     item.received_bytes = received;
                     let phase_total = if p.total > 0 { phase.base + p.total } else { -1 };
                     item.total_bytes = phase.approx_total.max(phase_total).max(received);
-                    item.speed = p.speed;
+                    // The speed is measured like a file's (`measure_speed`): yt-dlp reports its average since the start.
                 }
                 VideoEvent::Line(line) => {
                     item.log.push_str(&line);
@@ -720,7 +827,7 @@ impl Store {
             }
             inner.video_phase.insert(id, phase);
         }
-        self.mark_changed();
+        self.mark_item(id);
     }
 
     fn on_video_finished(self: &Arc<Self>, id: Uuid, generation: u64, result: Result<Option<String>, String>) {
@@ -998,12 +1105,23 @@ impl Store {
         }
     }
 
+    /// Opens the finished file with its application. Returns at once: the application (or Windows asking which
+    /// one to use) takes it from there, so the download window can close right away. A file that is gone is an
+    /// error here; a failure to open it is reported as a notification.
     pub fn open(&self, id: Uuid) -> Result<(), String> {
-        let path = self.lock().items.iter().find(|i| i.id == id).and_then(|i| i.final_path.clone());
-        let path = path.ok_or_else(|| t("The file is no longer there."))?;
-        util::open_path(Path::new(&path))
+        let item = self.lock().items.iter().find(|i| i.id == id).map(|i| (i.final_path.clone(), i.file_name.clone()));
+        let (path, name) = item.ok_or_else(|| t("The file is no longer there."))?;
+        let path = path.map(PathBuf::from).filter(|p| p.is_file()).ok_or_else(|| t("The file is no longer there."))?;
+        let app = self.app.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = util::open_path(&path) {
+                let _ = app.notification().builder().title(name).body(tf!("Could not open the file: {0}", e)).show();
+            }
+        });
+        Ok(())
     }
 
+    /// Shows the file in the file manager, or its folder. Returns at once, like `open`.
     pub fn reveal(&self, id: Uuid) {
         let settings = self.settings.get();
         let target = {
@@ -1014,7 +1132,7 @@ impl Store {
                 None => Self::destination_dir(&settings, item),
             }
         };
-        util::reveal_in_explorer(&target);
+        std::thread::spawn(move || util::reveal_in_explorer(&target));
     }
 
     pub fn url_of(&self, id: Uuid) -> Option<String> {
@@ -1047,35 +1165,12 @@ impl Store {
     // MARK: - Speed, tray, periodic save
 
     fn tick(self: &Arc<Self>) {
-        let now = Instant::now();
         let save_now;
-        let mut speed_changed = false;
         let mut stale_files: Vec<PathBuf> = vec![];
         let mut purged = false;
         {
             let mut inner = self.lock();
-            let mut active = HashSet::new();
             let inner = &mut *inner;
-            for item in inner.items.iter_mut().filter(|i| i.state == DownloadState::Downloading && i.kind == DownloadKind::File) {
-                active.insert(item.id);
-                if let Some((bytes, time)) = inner.samples.get(&item.id) {
-                    let dt = now.duration_since(*time).as_secs_f64();
-                    if dt > 0.0 {
-                        let inst = ((item.received_bytes - bytes) as f64 / dt).max(0.0);
-                        let new = if !item.stage.is_empty() {
-                            0.0 // reconnecting
-                        } else if item.speed == 0.0 {
-                            inst
-                        } else {
-                            item.speed * 0.6 + inst * 0.4
-                        };
-                        speed_changed |= (new - item.speed).abs() > 1.0;
-                        item.speed = new;
-                    }
-                }
-                inner.samples.insert(item.id, (item.received_bytes, now));
-            }
-            inner.samples.retain(|id, _| active.contains(id));
             inner.ticks += 1;
 
             // Paused/failed downloads remember since when; their partial data goes after 24 hours (checked
@@ -1116,7 +1211,7 @@ impl Store {
         if !stale_files.is_empty() {
             tauri::async_runtime::spawn(delete_files(stale_files));
         }
-        if speed_changed || purged {
+        if purged {
             self.mark_changed();
         }
         tray::update(&self.app, &self.summary());
@@ -1149,22 +1244,21 @@ impl Store {
                 cleaned = true;
             }
         }
-        let known: HashSet<String> = items.iter().map(|i| format!(".dm-{}.part", i.id)).collect();
+        let known: HashSet<String> =
+            items.iter().filter_map(|i| i.part_path().file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         {
             let mut inner = self.lock();
             inner.items = items;
             inner.save_pending = cleaned;
         }
-        // Remove `.dm-<id>.part` files left behind by downloads that are no longer in the list. Another copy of
-        // the app (a test build with its own data folder) may download into the same folder, and its part files
-        // are not in this list either: only the installed app cleans up, and only files untouched for a day.
-        if std::env::var_os("EDM_DATA_DIR").is_some() {
-            return;
-        }
+        // Remove part files of this copy (its tag in the name) left behind by downloads that are no longer in the
+        // list. Another copy of the app downloading into the same folder tags its part files differently, and
+        // untagged ones (earlier versions) cannot be told apart: both are left alone.
+        let prefix = crate::models::part_prefix();
         if let Ok(entries) = std::fs::read_dir(self.settings.get().download_dir()) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with(".dm-") && name.ends_with(".part") && !known.contains(&name) && untouched_for_a_day(&e.path()) {
+                if name.starts_with(&prefix) && name.ends_with(".part") && !known.contains(&name) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -1218,11 +1312,6 @@ fn forget_credentials(item: &mut DownloadItem) -> Option<PathBuf> {
     item.cookie_file.take().map(PathBuf::from)
 }
 
-fn untouched_for_a_day(path: &Path) -> bool {
-    let age = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-    age.is_some_and(|a| a.as_millis() as i64 > STALE_PARTIAL_MS)
-}
-
 pub fn write_cookie_file(cookies: &[ExtensionCookie], id: Uuid) -> Option<String> {
     let mut lines = vec!["# Netscape HTTP Cookie File".to_string()];
     for c in cookies {
@@ -1268,6 +1357,10 @@ fn manifest_path(url: &str) -> Option<PathBuf> {
 
 /// Tags a downloaded file like a browser download would (Zone.Identifier stream, "Internet" zone),
 /// so SmartScreen and Office Protected View assess it on first open.
+#[cfg(not(windows))]
+pub fn apply_mark_of_the_web(_file: &Path, _source: &str) {}
+
+#[cfg(windows)]
 pub fn apply_mark_of_the_web(file: &Path, source: &str) {
     let mut ads = file.as_os_str().to_owned();
     ads.push(":Zone.Identifier");
@@ -1458,6 +1551,19 @@ mod tests {
         assert!(manifest_path("file:///C:/Users/Public/movie.m3u8").is_none());
         assert!(manifest_path("https://cdn.example/a.m3u8").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speed_over_the_recent_past() {
+        let t0 = Instant::now();
+        let at = |ms: u64, bytes: i64| (t0 + Duration::from_millis(ms), bytes);
+        let mut s: VecDeque<(Instant, i64)> = [at(0, 0), at(100, 1_000_000)].into_iter().collect();
+        assert_eq!(window_speed(&s), None, "too short a time to tell");
+        s.push_back(at(2000, 20_000_000));
+        assert_eq!(window_speed(&s), Some(10_000_000.0));
+        // Nothing arrives: the speed falls, without going below zero.
+        let flat: VecDeque<(Instant, i64)> = [at(0, 5), at(1000, 5)].into_iter().collect();
+        assert_eq!(window_speed(&flat), Some(0.0));
     }
 
     #[test]

@@ -158,7 +158,7 @@ impl Server {
             }
         }
         if let Some(h) = req.headers.get("x-edm-extension").map(|h| h.to_lowercase()) {
-            if ["chrome", "brave", "edge", "firefox"].contains(&h.as_str()) {
+            if crate::browsers::Browser::from_key(&h).is_some() {
                 browser = h;
             }
         }
@@ -200,7 +200,7 @@ impl Server {
                 json!({
                     "ok": true,
                     "app": "EDM",
-                    "platform": "windows",
+                    "platform": std::env::consts::OS,
                     "version": VERSION,
                     "ytdlp": video::locate_ytdlp(&settings.ytdlp_path).is_some(),
                     "active": self.store.summary().active_count,
@@ -214,10 +214,7 @@ impl Server {
                 let Ok(body) = serde_json::from_slice::<CheckBody>(&req.body) else {
                     return (400, json!({"ok": false, "error": "invalid request"}));
                 };
-                let capture = reqwest::Url::parse(&body.url)
-                    .ok()
-                    .filter(|u| matches!(u.scheme(), "http" | "https"))
-                    .is_some_and(|u| settings.should_capture(&u, body.filename.as_deref().filter(|f| !f.is_empty())));
+                let capture = util::web_url(&body.url).is_some_and(|u| settings.should_capture(&u, body.filename.as_deref().filter(|f| !f.is_empty())));
                 (200, json!({"ok": true, "capture": capture}))
             }
             // Qualities of the video on a page, for the "Download this video" panel.
@@ -226,7 +223,7 @@ impl Server {
                     return (400, json!({"ok": false, "error": "invalid request"}));
                 };
                 // The address becomes a yt-dlp argument: only a web address, never something read as an option.
-                if !reqwest::Url::parse(&body.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+                if util::web_url(&body.url).is_none() {
                     return (400, json!({"ok": false, "error": "invalid url"}));
                 }
                 match self.formats(body, &settings).await {
@@ -239,7 +236,7 @@ impl Server {
                 let Some(url) = serde_json::from_slice::<Value>(&req.body)
                     .ok()
                     .and_then(|v| v["url"].as_str().map(str::to_string))
-                    .filter(|u| reqwest::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "http" | "https")))
+                    .filter(|u| util::web_url(u).is_some())
                 else {
                     return (400, json!({"ok": false, "error": "invalid url"}));
                 };

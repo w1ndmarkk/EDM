@@ -17,13 +17,33 @@ use crate::i18n::t;
 use crate::paths::bin_dir;
 use crate::segmented::{self, Event, CLIENT};
 use crate::store::DEFAULT_USER_AGENT;
-use crate::{tf, video};
+use crate::{tf, util, video};
 
 const YTDLP_REPO: &str = "yt-dlp/yt-dlp";
 const DENO_REPO: &str = "denoland/deno";
-const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 const YTDLP_SUMS_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
-const DENO_URL: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+
+/// The yt-dlp release file for this system (its name in SHA2-256SUMS too) and deno's archive.
+#[cfg(windows)]
+const YTDLP_ASSET: &str = "yt-dlp.exe";
+#[cfg(windows)]
+const DENO_ASSET: &str = "deno-x86_64-pc-windows-msvc.zip";
+#[cfg(all(not(windows), target_arch = "aarch64"))]
+const YTDLP_ASSET: &str = "yt-dlp_linux_aarch64";
+#[cfg(all(not(windows), target_arch = "aarch64"))]
+const DENO_ASSET: &str = "deno-aarch64-unknown-linux-gnu.zip";
+#[cfg(all(not(windows), not(target_arch = "aarch64")))]
+const YTDLP_ASSET: &str = "yt-dlp_linux";
+#[cfg(all(not(windows), not(target_arch = "aarch64")))]
+const DENO_ASSET: &str = "deno-x86_64-unknown-linux-gnu.zip";
+
+fn ytdlp_url() -> String {
+    format!("https://github.com/{YTDLP_REPO}/releases/latest/download/{YTDLP_ASSET}")
+}
+
+fn deno_url() -> String {
+    format!("https://github.com/{DENO_REPO}/releases/latest/download/{DENO_ASSET}")
+}
 /// Approximate download size, shown in the install prompt.
 pub const DENO_DOWNLOAD_SIZE: &str = "~45 MB";
 
@@ -236,10 +256,10 @@ impl Tools {
     }
 
     async fn install_ytdlp_inner(self: &Arc<Self>) -> Result<String, String> {
-        let tmp = bin_dir().join("yt-dlp.new.exe");
-        let dest = bin_dir().join("yt-dlp.exe");
+        let tmp = bin_dir().join(util::exe("yt-dlp.new"));
+        let dest = bin_dir().join(util::exe("yt-dlp"));
         let result = async {
-            self.download(YTDLP_URL, &tmp).await?;
+            self.download(&ytdlp_url(), &tmp).await?;
             self.set(|s| s.message = Some(t("Verifying…")));
             let sums = fetch_text(YTDLP_SUMS_URL).await?;
             let expected = sums
@@ -247,10 +267,11 @@ impl Tools {
                 .find_map(|l| {
                     let mut parts = l.split_whitespace();
                     let hash = parts.next()?;
-                    (parts.next()? == "yt-dlp.exe").then(|| hash.to_lowercase())
+                    (parts.next()? == YTDLP_ASSET).then(|| hash.to_lowercase())
                 })
                 .ok_or_else(|| t("Could not fetch the checksum for verification."))?;
             verify_sha256(&tmp, &expected)?;
+            util::make_executable(&tmp).map_err(|e| e.to_string())?;
             let tmp2 = tmp.clone();
             let version = tokio::task::spawn_blocking(move || video::tool_version(&tmp2))
                 .await
@@ -288,20 +309,21 @@ impl Tools {
 
     async fn install_deno_inner(self: &Arc<Self>) -> Result<String, String> {
         let zip_path = bin_dir().join("deno.download.zip");
-        let tmp = bin_dir().join("deno.new.exe");
-        let dest = bin_dir().join("deno.exe");
+        let tmp = bin_dir().join(util::exe("deno.new"));
+        let dest = bin_dir().join(util::exe("deno"));
         let result = async {
-            self.download(DENO_URL, &zip_path).await?;
+            self.download(&deno_url(), &zip_path).await?;
             self.set(|s| s.message = Some(t("Verifying…")));
             // The published file holds the hash somewhere in it (plain "<hash>  <name>" or a Get-FileHash table).
-            let sums = fetch_text(&format!("{DENO_URL}.sha256sum")).await?;
+            let sums = fetch_text(&format!("{}.sha256sum", deno_url())).await?;
             let expected = sums
                 .split_whitespace()
                 .find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
                 .map(str::to_lowercase)
                 .ok_or_else(|| t("Could not fetch the checksum for verification."))?;
             verify_sha256(&zip_path, &expected)?;
-            extract_file(&zip_path, "deno.exe", &tmp).map_err(|_| t("The deno archive could not be unpacked."))?;
+            extract_file(&zip_path, &util::exe("deno"), &tmp).map_err(|_| t("The deno archive could not be unpacked."))?;
+            util::make_executable(&tmp).map_err(|e| e.to_string())?;
             let tmp2 = tmp.clone();
             let version = tokio::task::spawn_blocking(move || video::tool_version(&tmp2))
                 .await

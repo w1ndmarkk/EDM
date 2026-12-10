@@ -19,23 +19,23 @@ pub fn locate_ytdlp(custom: &str) -> Option<PathBuf> {
     if !custom.is_empty() {
         candidates.push(PathBuf::from(custom));
     }
-    candidates.push(bin_dir().join("yt-dlp.exe"));
-    candidates.push(bundled_tools_dir().join("yt-dlp.exe"));
-    candidates.into_iter().find(|p| p.is_file()).or_else(|| search_path("yt-dlp.exe"))
+    candidates.push(bin_dir().join(util::exe("yt-dlp")));
+    candidates.push(bundled_tools_dir().join(util::exe("yt-dlp")));
+    candidates.into_iter().find(|p| p.is_file()).or_else(|| search_path(&util::exe("yt-dlp")))
 }
 
 pub fn locate_ffmpeg() -> Option<PathBuf> {
-    Some(bundled_tools_dir().join("ffmpeg.exe")).filter(|p| p.is_file()).or_else(|| search_path("ffmpeg.exe"))
+    Some(bundled_tools_dir().join(util::exe("ffmpeg"))).filter(|p| p.is_file()).or_else(|| search_path(&util::exe("ffmpeg")))
 }
 
 /// deno is the JavaScript runtime yt-dlp uses to solve YouTube's n/signature challenges.
 /// Without it YouTube downloads fail or lose formats (see https://github.com/yt-dlp/yt-dlp/wiki/EJS).
 pub fn locate_deno() -> Option<PathBuf> {
-    let mut candidates = vec![bin_dir().join("deno.exe"), bundled_tools_dir().join("deno.exe")];
+    let mut candidates = vec![bin_dir().join(util::exe("deno")), bundled_tools_dir().join(util::exe("deno"))];
     if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".deno").join("bin").join("deno.exe"));
+        candidates.push(home.join(".deno").join("bin").join(util::exe("deno")));
     }
-    candidates.into_iter().find(|p| p.is_file()).or_else(|| search_path("deno.exe"))
+    candidates.into_iter().find(|p| p.is_file()).or_else(|| search_path(&util::exe("deno")))
 }
 
 pub fn host_matches(host: &str, domains: &[&str]) -> bool {
@@ -111,7 +111,6 @@ fn merged_cookie_file(item_cookies: Option<&str>, host: Option<&str>) -> Option<
 pub struct Progress {
     pub downloaded: i64,
     pub total: i64,
-    pub speed: f64,
 }
 
 pub enum VideoEvent {
@@ -215,11 +214,11 @@ fn push_url(args: &mut Vec<String>, url: &str) {
 
 /// A hidden-console yt-dlp process with UTF-8 output and the bundled tools on %PATH%.
 fn command(executable: &Path, args: &[String]) -> tokio::process::Command {
-    let mut path_env = std::ffi::OsString::from(bundled_tools_dir());
+    let mut dirs = vec![bundled_tools_dir()];
     if let Some(p) = std::env::var_os("PATH") {
-        path_env.push(";");
-        path_env.push(p);
+        dirs.extend(std::env::split_paths(&p));
     }
+    let path_env = std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default());
     let mut cmd = tokio::process::Command::new(executable);
     // Without it yt-dlp drops characters from the paths it prints (the "？" it puts in place of "?" in Windows file
     // names), so the printed path would not match the file on disk.
@@ -230,8 +229,13 @@ fn command(executable: &Path, args: &[String]) -> tokio::process::Command {
         .env("PYTHONUTF8", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(util::CREATE_NO_WINDOW);
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(util::CREATE_NO_WINDOW);
+    // Its own process group, so pause and cancel can end yt-dlp together with the ffmpeg it started
+    // (`util::kill_tree`).
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd
 }
 
@@ -489,6 +493,13 @@ pub fn run(
     .iter()
     .map(|s| s.to_string())
     .collect();
+    // yt-dlp reports progress once per read, and grows its reads to about a second's worth of data: the download
+    // window would move about once a second. Fixed 128 KB reads, with output at most ten times a second.
+    // --progress-delta is new (2024): only for the copies EDM bundles or installed, not an older one elsewhere.
+    let own_copy = opts.executable.starts_with(bin_dir()) || opts.executable.starts_with(bundled_tools_dir());
+    if own_copy {
+        args.extend(["--buffer-size", "128K", "--no-resize-buffer", "--progress-delta", "0.1"].map(String::from));
+    }
     args.extend([
         "-P".into(),
         format!("home:{}", opts.output_dir.to_string_lossy()),
@@ -497,7 +508,7 @@ pub fn run(
         "-o".into(),
         template,
         "--progress-template".into(),
-        "download:DMP|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s".into(),
+        "download:DMP|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s".into(),
         "--print".into(),
         "after_move:filepath".into(),
         "--print".into(),
@@ -563,13 +574,13 @@ async fn read_lines(
             }
             if let Some(rest) = line.strip_prefix("DMP|") {
                 let p: Vec<&str> = rest.split('|').collect();
-                if p.len() >= 4 {
+                if p.len() >= 3 {
                     let num = |s: &str| s.parse::<f64>().map(|v| v as i64).unwrap_or(-1);
                     let mut total = num(p[1]);
                     if total <= 0 {
                         total = num(p[2]);
                     }
-                    on_event(VideoEvent::Progress(Progress { downloaded: num(p[0]).max(0), total, speed: p[3].parse::<f64>().unwrap_or(0.0).max(0.0) }));
+                    on_event(VideoEvent::Progress(Progress { downloaded: num(p[0]).max(0), total }));
                 }
                 continue;
             }

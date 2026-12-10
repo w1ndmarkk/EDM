@@ -33,7 +33,7 @@ pub struct UpdaterStatus {
 struct Release {
     version: String,
     page: String,
-    /// Windows installer asset (setup .exe preferred over .msi).
+    /// Installer for this system (see `pick_installer`).
     installer: Option<(String, String)>,
     notes: String,
 }
@@ -143,7 +143,8 @@ impl Updater {
         match prompt::ask(&self.app, spec).await.button {
             Some(0) => match r.installer {
                 Some((name, url)) => {
-                    self.store.add(NewDownload { url, file_name: Some(name), ..Default::default() });
+                    // The user asked for it just now: it starts whatever "Start new downloads immediately" says.
+                    self.store.add(NewDownload { url, file_name: Some(name), start_now: true, ..Default::default() });
                 }
                 None => util::open_url(&r.page),
             },
@@ -191,21 +192,25 @@ async fn fetch_latest(repo: &str) -> Result<Release, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let is_x64 = |n: &str| !n.contains("arm64") && !n.contains("aarch64");
-    let installer = assets
-        .iter()
-        .find(|(n, _)| {
-            let n = n.to_lowercase();
-            n.ends_with(".exe") && n.contains("setup") && is_x64(&n)
-        })
-        .or_else(|| assets.iter().find(|(n, _)| n.to_lowercase().ends_with(".msi") && is_x64(&n.to_lowercase())))
-        .cloned();
+    let installer = pick_installer(&assets, cfg!(windows), std::path::Path::new("/etc/debian_version").exists(), cfg!(target_arch = "aarch64"));
     Ok(Release {
         version: tag.trim_start_matches('v').to_string(),
         page: obj["html_url"].as_str().map(str::to_string).unwrap_or_else(|| format!("https://github.com/{repo}/releases/latest")),
         installer,
         notes: obj["body"].as_str().unwrap_or("").trim().to_string(),
     })
+}
+
+/// The release file to offer on this system. Windows: the setup .exe, else the .msi (x64). Linux: the .deb on
+/// Debian and Ubuntu, the .rpm elsewhere (Fedora, RHEL), for this processor.
+fn pick_installer(assets: &[(String, String)], windows: bool, debian: bool, arm: bool) -> Option<(String, String)> {
+    let is_arm = |n: &str| n.contains("arm64") || n.contains("aarch64");
+    let find = |ok: &dyn Fn(&str) -> bool| assets.iter().find(|(n, _)| ok(&n.to_lowercase())).cloned();
+    if windows {
+        return find(&|n| n.ends_with(".exe") && n.contains("setup") && !is_arm(n)).or_else(|| find(&|n| n.ends_with(".msi") && !is_arm(n)));
+    }
+    let ext = if debian { ".deb" } else { ".rpm" };
+    find(&|n| n.ends_with(ext) && is_arm(n) == arm)
 }
 
 pub fn is_newer(a: &str, b: &str) -> bool {
@@ -224,6 +229,19 @@ pub fn is_newer(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn installer_for_this_system() {
+        let assets: Vec<(String, String)> =
+            ["EDM_1.4.0_x64-setup.exe", "EDM_1.4.0_x64_en-US.msi", "EDM_1.4.0_amd64.deb", "EDM-1.4.0-1.x86_64.rpm", "EDM-1.4.0-1.aarch64.rpm", "edm-extension-1.3.7.zip"]
+                .iter().map(|n| (n.to_string(), format!("https://x/{n}"))).collect();
+        let name = |windows, debian, arm| super::pick_installer(&assets, windows, debian, arm).map(|(n, _)| n);
+        assert_eq!(name(true, false, false).as_deref(), Some("EDM_1.4.0_x64-setup.exe"));
+        assert_eq!(name(false, true, false).as_deref(), Some("EDM_1.4.0_amd64.deb"));
+        assert_eq!(name(false, false, false).as_deref(), Some("EDM-1.4.0-1.x86_64.rpm"));
+        assert_eq!(name(false, false, true).as_deref(), Some("EDM-1.4.0-1.aarch64.rpm"));
+        assert_eq!(name(false, true, true), None, "no ARM .deb in this release");
+    }
+
     #[test]
     fn versions() {
         assert!(super::is_newer("1.2.0", "1.1.9"));

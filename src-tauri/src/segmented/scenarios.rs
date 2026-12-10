@@ -398,8 +398,10 @@ async fn free_connections_take_over_from_a_slow_one() {
         assert_eq!(w[0].end + 1, w[1].start);
     }
     assert!(s.iter().all(|s| s.received == s.length()));
-    // Alone, the slow connection needs 128 pieces x 80 ms for its 2 MB.
-    assert!(o.took < Duration::from_secs(9), "took {:?}", o.took);
+    // The slow connection's segment (the first quarter) was cut short: free connections took over its end.
+    // Checked on the segments rather than the time, which depends on the machine running the test.
+    let first = s.iter().find(|s| s.start == 0).unwrap();
+    assert!(first.end < (data.len() / 4) as i64 - 1, "the slow segment kept its whole range (ends at {})", first.end);
 }
 
 /// One connection (Settings ▸ connections = 1) continues after a pause instead of starting over.

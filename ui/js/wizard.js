@@ -13,6 +13,8 @@ let error = '';
 let copied = false;
 
 const closeWindow = () => TAURI.window.getCurrentWindow().close();
+// The file manager by its name on Windows.
+const showInFolder = () => t(PLATFORM === 'windows' ? 'Show in Explorer' : 'Show in Folder');
 const browser = () => browsers[index];
 const steps = () => stepsOf(browser());
 const isLastStep = () => step >= steps().length - 1;
@@ -20,7 +22,7 @@ const isLastBrowser = () => index >= browsers.length - 1;
 
 async function init() {
   const b = await invoke('bootstrap');
-  await initI18n(b.lang);
+  await initI18n(b.lang, b.platform);
   server = b.server;
   browsers = (await invoke('browsers_status')).filter((x) => x.installed);
   $('#bicon').innerHTML = icon('puzzle');
@@ -77,7 +79,7 @@ function render() {
   if (!browsers.length) {
     $('#browserName').textContent = t('Browser Extension Setup');
     $('#progressText').textContent = '';
-    main.append(para(t('No supported browser was found (Chrome, Edge, Brave, Firefox).')));
+    main.append(para(t('No supported browser was found (Chrome, Chromium, Edge, Brave, Vivaldi, Firefox, Zen).')));
     $('#back').classList.add('hidden');
     $('#skip').classList.add('hidden');
     $('#next').textContent = t('Close');
@@ -96,8 +98,8 @@ function render() {
     case 'install':
       main.append(
         title(t('Install the EDM add-on')),
-        para(t('Click the button below. Firefox asks whether to add EDM: click “Add”. The add-on is signed by Mozilla and stays installed. After an EDM update, run this step again to update the add-on.')),
-        el('div', { class: 'row' }, button(t('Install in Firefox'), 'puzzle', async () => {
+        para(t('Click the button below. {0} asks whether to add EDM: click “Add”. The add-on is signed by Mozilla and stays installed. After an EDM update, run this step again to update the add-on.', b.name)),
+        el('div', { class: 'row' }, button(t('Install in {0}', b.name), 'puzzle', async () => {
           try { await invoke('install_signed_addon', { key: b.key }); error = ''; } catch (e) { error = String(e); }
           render();
         }, 'btn primary')),
@@ -114,16 +116,16 @@ function render() {
             catch (e) { error = String(e); }
             render();
           }, 'btn primary'),
-          button(t('Show in Explorer'), null, () => invoke('open_folder', { which: 'browser:' + b.key }))),
+          button(showInFolder(), null, () => invoke('open_folder', { which: 'browser:' + b.key }))),
         statusRow(b.filesPrepared, t('Files are ready'), t('Click “Prepare Files”')),
         el('p', { class: 'caption', text: t('Keep this folder in place; the browser loads the extension from it.') }));
       break;
     }
     case 'open': {
-      if (b.key === 'firefox') {
+      if (b.firefoxFamily) {
         main.append(
-          title(t('Open the add-on debugging page in Firefox')),
-          para(t('Click the button below. Firefox opens the “This Firefox” page, where add-ons are loaded from a folder. Firefox has no Developer mode switch.')),
+          title(t('Open the add-on debugging page in {0}', b.name)),
+          para(t('Click the button below. {0} opens the “This Firefox” page, where add-ons are loaded from a folder. It has no Developer mode switch.', b.name)),
           el('div', { class: 'row' }, button(t('Open {0}', 'about:debugging'), 'globe', async () => {
             try { await invoke('open_extensions_page', { key: b.key }); error = ''; } catch (e) { error = String(e); }
             render();
@@ -136,7 +138,7 @@ function render() {
         title(t('Open the extensions page and turn on Developer mode')),
         para(manual
           ? t('Click the button below: Edge opens a new window and the address below is copied. Paste it into the address bar (Ctrl+V) and press Enter. Then switch on “Developer mode” in the left sidebar.')
-          : t('Click the button below. On the page that opens, switch on “Developer mode” (top right in Chrome and Brave, in the left sidebar in Edge).')),
+          : t('Click the button below. On the page that opens, switch on “Developer mode” (top right in most browsers, in the left sidebar in Edge).')),
         el('div', { class: 'row' }, button(manual ? t('Open Edge and copy the address') : t('Open {0}', b.extensionsPage), 'globe', async () => {
           try { b.pasteHint = await invoke('open_extensions_page', { key: b.key }); error = ''; } catch (e) { error = String(e); }
           render();
@@ -149,16 +151,16 @@ function render() {
     case 'load':
       main.append(
         title(t('Load the extension folder')),
-        para(b.key === 'firefox'
+        para(b.firefoxFamily
           ? t('Click “Load Temporary Add-on…”. In the file dialog, paste the path below into the address bar (Ctrl+L), press Enter, select “manifest.json” and click “Open”.')
           : t('Click “Load unpacked” on the extensions page. In the folder dialog, paste the path below into the address bar (Ctrl+L), press Enter, then click “Select Folder”.')),
         pathBox(b.folder),
-        b.key === 'firefox'
-          ? el('p', { class: 'caption warning', text: t('Firefox removes temporary add-ons when it closes: load it again after restarting Firefox, until a signed EDM add-on is available.') })
+        b.firefoxFamily
+          ? el('p', { class: 'caption warning', text: t('{0} removes temporary add-ons when it closes: load it again after every restart, until a signed EDM add-on is available.', b.name) })
           : '',
         el('div', { class: 'row' },
           button(copied ? t('Copied') : t('Copy Folder Path'), 'copy', async () => { await invoke('copy_text', { text: b.folder }); copied = true; render(); }, 'btn primary'),
-          button(t('Show in Explorer'), null, () => invoke('open_folder', { which: 'browser:' + b.key }))));
+          button(showInFolder(), null, () => invoke('open_folder', { which: 'browser:' + b.key }))));
       break;
     default:
       main.append(

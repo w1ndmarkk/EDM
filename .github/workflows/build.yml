@@ -50,3 +50,42 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi
             build/edm-extension-*.zip
             Extension-signed/edm-firefox.xpi
+
+  # .deb (Ubuntu 22.04+, Debian 12+) and .rpm (Fedora, RHEL 10 with EPEL). Built on the oldest supported Ubuntu, so
+  # the program runs with its C library and every newer one. RHEL 9 has no WebKitGTK 4.1, which Tauri 2 needs.
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries (WebKitGTK 4.1, tray, rpm tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev rpm unzip xz-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Fetch bundled tools (yt-dlp, ffmpeg, deno)
+        run: bash scripts/fetch-tools.sh
+      - name: Unit tests
+        working-directory: src-tauri
+        run: cargo test
+      - name: Build packages (.deb + .rpm)
+        working-directory: src-tauri
+        run: cargo tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EDM-linux
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/rpm/*.rpm
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/rpm/*.rpm

@@ -20,7 +20,7 @@ const CATEGORIES = ['compressed', 'document', 'music', 'program', 'video'];
 // ---------- Startup ----------
 async function init() {
   const b = await invoke('bootstrap');
-  await initI18n(b.lang);
+  await initI18n(b.lang, b.platform);
   Object.assign(state, { items: b.items, settings: b.settings, server: b.server, defaults: { captureTypes: b.defaultCaptureTypes } });
 
   setupToolbar();
@@ -194,7 +194,7 @@ function statusText(it) {
     default: {
       const pct = it.totalBytes > 0 ? `${Math.floor(progressOf(it) * 100)}% ` : '';
       // Videos: yt-dlp's phase. Files: "Reconnecting…" while no data arrives.
-      if (it.state === 'downloading' && it.stage) return pct + it.stage;
+      if (isActive(it.state) && it.stage) return pct + it.stage;
       return pct + stateLabel(it.state);
     }
   }
@@ -340,7 +340,7 @@ function openMenu(x, y) {
     sep();
     add(t('Remove from List'), 'list', () => { act('remove'); state.selection.clear(); });
     if (items.some((i) => i.state === 'completed')) {
-      add(t('Move File to Recycle Bin and Remove'), 'trash', () => { act('trash'); state.selection.clear(); }, 'danger');
+      add(t(PLATFORM === 'windows' ? 'Move File to Recycle Bin and Remove' : 'Move File to Trash and Remove'), 'trash', () => { act('trash'); state.selection.clear(); }, 'danger');
     }
   }
   menu.classList.remove('hidden');

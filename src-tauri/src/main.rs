@@ -68,6 +68,8 @@ fn main() {
             updater.start();
             let custom = settings.get().ytdlp_path;
             tauri::async_runtime::spawn(async move { tools.refresh(custom).await });
+            // Extension folders prepared by an earlier version get the bundled extension.
+            tauri::async_runtime::spawn_blocking(browsers::refresh_prepared);
 
             let s = settings.get();
             if s.onboarding_done {
@@ -120,6 +122,8 @@ fn main() {
             commands::login_clear,
             commands::updater_status,
             commands::check_updates,
+            commands::tray_available,
+            commands::quit_app,
             commands::prompt_get,
             commands::prompt_answer,
         ])

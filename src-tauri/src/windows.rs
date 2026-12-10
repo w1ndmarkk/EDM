@@ -23,7 +23,34 @@ fn focus<R: Runtime>(w: &WebviewWindow<R>) {
     let _ = w.set_focus();
 }
 
+/// Linux: the desktop's colour scheme as GNOME and the desktops following it store it, or a dark GTK theme set by
+/// hand. Only the colour a window is painted in before its page shows depends on it; the pages follow the desktop.
+#[cfg(not(windows))]
+pub fn system_dark() -> bool {
+    let dark = |s: &str| s.to_lowercase().contains("dark");
+    if std::env::var("GTK_THEME").is_ok_and(|t| dark(&t)) {
+        return true;
+    }
+    // GNOME: the Dark style (42+), or a dark GTK theme picked by hand.
+    let gsettings = |key: &str| {
+        std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", key])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    if gsettings("color-scheme").contains("prefer-dark") || dark(&gsettings("gtk-theme")) {
+        return true;
+    }
+    // KDE Plasma: the colour scheme (Breeze Dark) in kdeglobals.
+    dirs::config_dir()
+        .and_then(|c| std::fs::read_to_string(c.join("kdeglobals")).ok())
+        .is_some_and(|text| text.lines().any(|l| l.trim_start().starts_with("ColorScheme=") && dark(l)))
+}
+
 /// Windows "apps" theme (Settings ▸ Personalization ▸ Colors), which the pages follow via prefers-color-scheme.
+#[cfg(windows)]
 pub fn system_dark() -> bool {
     use winreg::enums::HKEY_CURRENT_USER;
     winreg::RegKey::predef(HKEY_CURRENT_USER)
@@ -38,7 +65,14 @@ pub fn system_dark() -> bool {
 pub fn painted<'a, R: Runtime, M: Manager<R>>(b: WebviewWindowBuilder<'a, R, M>) -> WebviewWindowBuilder<'a, R, M> {
     let dark = system_dark();
     let bg = if dark { Color(0x20, 0x20, 0x20, 0xff) } else { Color(0xf3, 0xf3, 0xf3, 0xff) };
-    b.background_color(bg).theme(Some(if dark { Theme::Dark } else { Theme::Light }))
+    // Linux: dark when the desktop is (GTK 3 does not follow GNOME's Dark style by itself, and the page's
+    // prefers-color-scheme follows GTK); otherwise the desktop's own GTK theme is kept, never forced to light.
+    let theme = match (cfg!(windows), dark) {
+        (_, true) => Some(Theme::Dark),
+        (true, false) => Some(Theme::Light),
+        (false, false) => None,
+    };
+    b.background_color(bg).theme(theme)
 }
 
 /// No white flash while a window opens: painted in the page's colours, and hidden until its page has loaded.
@@ -87,7 +121,17 @@ pub fn show_main(app: &AppHandle, action: Option<String>) {
             .center();
         let built = without_flash(built).build();
         match built {
-            Ok(w) => reveal(w),
+            Ok(w) => {
+                let handle = app.clone();
+                w.on_window_event(move |e| {
+                    if matches!(e, tauri::WindowEvent::Destroyed) {
+                        // Off the UI thread: it asks the session bus.
+                        let handle = handle.clone();
+                        tauri::async_runtime::spawn_blocking(move || crate::tray::explain_background_without_tray(&handle));
+                    }
+                });
+                reveal(w)
+            }
             Err(e) => eprintln!("main window: {e}"),
         }
     });

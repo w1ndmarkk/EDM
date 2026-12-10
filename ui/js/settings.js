@@ -19,7 +19,13 @@ const patch = (p) => invoke('set_settings', { patch: p });
 
 async function init() {
   const b = await invoke('bootstrap');
-  await initI18n(b.lang);
+  await initI18n(b.lang, b.platform);
+  if (PLATFORM !== 'windows') {
+    const label = document.querySelector('[data-i18n="Start EDM in the background when Windows starts"]');
+    if (label) label.textContent = t('Start EDM in the background when you sign in');
+    invoke('tray_available').then((shown) => $('#noTray').classList.toggle('hidden', shown), () => {});
+  }
+  $('#quitApp').onclick = () => invoke('quit_app');
   settings = b.settings;
   server = b.server;
 

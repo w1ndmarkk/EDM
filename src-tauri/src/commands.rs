@@ -27,6 +27,8 @@ type Res<T> = Result<T, String>;
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
     lang: &'static str,
+    /// "windows" or "linux": the pages word a few things by it (file manager, startup).
+    platform: &'static str,
     version: &'static str,
     settings: Settings,
     items: Vec<ItemView>,
@@ -41,6 +43,7 @@ pub struct Bootstrap {
 pub async fn bootstrap(settings: State<'_, Arc<SettingsStore>>, store: State<'_, Arc<Store>>, server: State<'_, Arc<Server>>) -> Res<Bootstrap> {
     Ok(Bootstrap {
         lang: i18n::lang(),
+        platform: std::env::consts::OS,
         version: VERSION,
         settings: settings.get(),
         items: store.views(),
@@ -265,7 +268,7 @@ pub fn register_autostart_by_default(app: &AppHandle) {
     if settings.get().autostart_auto_registered {
         return;
     }
-    let installed = std::env::current_exe().is_ok_and(|p| !p.to_string_lossy().to_lowercase().contains(r"\target\"));
+    let installed = std::env::current_exe().is_ok_and(|p| !p.components().any(|c| c.as_os_str() == "target"));
     if !installed {
         return;
     }
@@ -389,6 +392,19 @@ pub async fn updater_status(updater: State<'_, Arc<Updater>>) -> Res<UpdaterStat
 pub async fn check_updates(updater: State<'_, Arc<Updater>>) -> Res<()> {
     let updater = updater.inner().clone();
     tauri::async_runtime::spawn(async move { updater.check(true).await });
+    Ok(())
+}
+
+/// Whether the desktop shows EDM's tray icon (Settings explains how to get one when it does not).
+#[tauri::command]
+pub async fn tray_available() -> Res<bool> {
+    tokio::task::spawn_blocking(crate::tray::host_available).await.map_err(|e| e.to_string())
+}
+
+/// Quit EDM from a window: the way out on desktops without a tray icon (the tray menu has its own Quit).
+#[tauri::command]
+pub async fn quit_app(app: AppHandle) -> Res<()> {
+    app.exit(0);
     Ok(())
 }
 

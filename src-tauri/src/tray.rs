@@ -22,6 +22,54 @@ pub struct TrayState {
     last: Mutex<Option<(Summary, bool)>>,
 }
 
+/// Whether the desktop shows tray icons. Windows always does. On Linux the icon is a StatusNotifierItem, shown by
+/// KDE Plasma, Xfce, Cinnamon and Ubuntu's GNOME; plain GNOME (Fedora, RHEL, Rocky) shows it only with the
+/// "AppIndicator and KStatusNotifierItem Support" extension. Asked on the session bus each time (the extension can
+/// be switched on later); when the bus cannot be asked, the icon is assumed to show.
+#[cfg(windows)]
+pub fn host_available() -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+pub fn host_available() -> bool {
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    let ask = |program: &str, args: &[&str]| {
+        std::process::Command::new(program).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success())
+    };
+    // systemd's busctl (every systemd distribution), else GLib's gdbus.
+    if let Some(o) = ask(
+        "busctl",
+        &["--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", "s", WATCHER],
+    ) {
+        return String::from_utf8_lossy(&o.stdout).contains("true");
+    }
+    if let Some(o) = ask(
+        "gdbus",
+        &["call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.NameHasOwner", WATCHER],
+    ) {
+        return String::from_utf8_lossy(&o.stdout).contains("true");
+    }
+    true
+}
+
+/// The main window was closed and the desktop shows no tray icon: EDM keeps running in the background (browser
+/// downloads still arrive), which nothing on screen would tell. Said once per run, with the way back.
+pub fn explain_background_without_tray(app: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri_plugin_notification::NotificationExt;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if host_available() || SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = app
+        .notification()
+        .builder()
+        .title(t("EDM keeps running in the background"))
+        .body(t("Browser downloads still arrive. Open EDM again to show its window; Settings ▸ General has Quit EDM. For a tray icon on GNOME, turn on the “AppIndicator and KStatusNotifierItem Support” extension."))
+        .show();
+}
+
 /// The app icon with a green "downloading" dot in the lower right corner.
 fn with_badge(icon: &Image<'_>) -> Image<'static> {
     let (w, h) = (icon.width() as i32, icon.height() as i32);

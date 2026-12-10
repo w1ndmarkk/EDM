@@ -8,8 +8,31 @@ const api = typeof browser !== 'undefined' ? browser : chrome;
 const t = (k, subs) => { try { return api.i18n.getMessage(k, subs) || k; } catch { return k; } };
 
 const DEFAULTS = { port: 48213, intercept: true, minSizeMB: 0, sniff: true, panel: true };
-const BROWSER = /Firefox\//.test(navigator.userAgent) ? 'firefox'
-  : navigator.brave ? 'brave' : (/Edg\//.test(navigator.userAgent) ? 'edge' : 'chrome');
+// Firefox and the browsers built on it (Zen): Firefox's APIs (blocking webRequest, no "extraHeaders").
+const IS_FIREFOX = /Firefox\//.test(navigator.userAgent);
+// The browser's name for the app (Settings shows which browsers are connected). A first guess from the user agent,
+// made exact by detectBrowser(): Chromium and Vivaldi send Chrome's user agent, Zen sends Firefox's.
+let BROWSER = IS_FIREFOX ? 'firefox' : navigator.brave ? 'brave' : (/Edg\//.test(navigator.userAgent) ? 'edge' : 'chrome');
+
+async function detectBrowser() {
+  if (IS_FIREFOX) {
+    try {
+      const info = await api.runtime.getBrowserInfo();
+      if (/zen/i.test(`${info.name} ${info.vendor}`)) return 'zen';
+    } catch { /* keep firefox */ }
+    return 'firefox';
+  }
+  if (BROWSER !== 'chrome') return BROWSER; // Brave, Edge
+  // Vivaldi adds its own data to every tab.
+  try {
+    const [tab] = await api.tabs.query({});
+    if (tab && ('vivExtData' in tab || 'extData' in tab)) return 'vivaldi';
+  } catch { /* no tab to look at */ }
+  // Chrome names itself among the brands; Chromium (ungoogled-chromium too) does not.
+  const brands = (navigator.userAgentData && navigator.userAgentData.brands) || [];
+  if (brands.length && !brands.some((b) => /Google Chrome/i.test(b.brand))) return 'chromium';
+  return 'chrome';
+}
 
 const MEDIA_EXT = /\.(mp4|m4v|webm|mkv|mov|avi|flv|mp3|m4a|aac|ogg|opus|wav|flac)(\?|#|$)/i;
 const FRAGMENT = /\.(ts|m4s|m4f|cmfv|cmfa|fmp4|init)(\?|#|$)|[/_.-](seg|segment|chunk|frag|fragment)[-_]?\d+/i;
@@ -29,9 +52,12 @@ const base = (s) => `http://127.0.0.1:${s.port}`;
 // without a CORS preflight, and the bridge only grants CORS to extension origins. Chrome omits the
 // Origin header on extension GET requests that are covered by host permissions, so Origin alone is not enough.
 const BRIDGE_HEADERS = { 'X-EDM-Extension': BROWSER };
+// Requests to the app wait for the exact name (a few milliseconds), so it never records the first guess.
+const browserReady = detectBrowser().then((b) => { BROWSER = b; BRIDGE_HEADERS['X-EDM-Extension'] = b; }, () => {});
 
 // ---------- App communication ----------
 async function ping(settings) {
+  await browserReady;
   settings = settings || (await getSettings());
   try {
     const ctrl = new AbortController();
@@ -50,6 +76,7 @@ async function ping(settings) {
 
 // ---------- Download progress: toolbar badge + popup list ----------
 async function bridgeJSON(path, init) {
+  await browserReady;
   const settings = await getSettings();
   const r = await fetch(base(settings) + path, { cache: 'no-store', ...init, headers: { ...BRIDGE_HEADERS, ...(init?.headers || {}) } });
   return r.json();
@@ -187,6 +214,7 @@ async function sendToApp({ url, filename, referer, kind, format, audio, title, m
     // A form's answer: EDM sends the form again (Content-Type is among `headers`).
     method: post ? 'POST' : null, body: post ? base64(post.bytes) : null,
   };
+  await browserReady;
   try {
     const r = await fetch(base(settings) + '/download', {
       method: 'POST', headers: { 'Content-Type': 'application/json', ...BRIDGE_HEADERS }, body: JSON.stringify(payload),
@@ -283,7 +311,7 @@ function keepHeaders(list) {
 }
 if (api.webRequest?.onSendHeaders) {
   // Chrome shows Cookie and Referer only with "extraHeaders"; Firefox shows everything and rejects that option.
-  const options = BROWSER === 'firefox' ? ['requestHeaders'] : ['requestHeaders', 'extraHeaders'];
+  const options = IS_FIREFOX ? ['requestHeaders'] : ['requestHeaders', 'extraHeaders'];
   try {
     api.webRequest.onSendHeaders.addListener((d) => {
       if (d.tabId < 0) return;
@@ -495,7 +523,7 @@ async function takeRequest(d) {
   }, () => {});
   return { cancel: true };
 }
-if (BROWSER === 'firefox') {
+if (IS_FIREFOX) {
   try {
     api.webRequest.onBeforeRequest.addListener(takeRequest, { urls: ['<all_urls>'], types: ['main_frame'] }, ['blocking']);
     api.webRequest.onHeadersReceived.addListener(takeResponse, { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame'] }, ['blocking', 'responseHeaders']);
@@ -861,7 +889,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'openPlaylist': sendResponse(await openPlaylistInApp(msg.url)); break;
         case 'takeLink': {
           const r = await takeLink(msg, sender.tab ? sender.tab.id : null);
-          if (r.navigate && BROWSER === 'firefox') passThrough.add(msg.url); // content.js opens it now: no second check
+          if (r.navigate && IS_FIREFOX) passThrough.add(msg.url); // content.js opens it now: no second check
           sendResponse(r);
           break;
         }

@@ -77,6 +77,11 @@
           <label class="item"><div class="grow"><span data-i18n="Open only the tray icon when EDM is started by hand"></span>
             <span class="caption" data-i18n="The app keeps running in the system tray so browser extensions can hand over downloads at any time. Closing the window does not quit; use Quit from the tray icon."></span></div>
             <span class="switch"><input type="checkbox" data-setting="startInTray"><span></span></span></label>
+          <div class="item hidden" id="noTray"><div class="grow"><span data-i18n="This desktop shows no tray icon"></span>
+            <span class="caption" data-i18n="EDM still runs in the background after its window is closed; open it again from the app menu. On GNOME, turn on the “AppIndicator and KStatusNotifierItem Support” extension (Fedora, RHEL, Rocky: package gnome-shell-extension-appindicator) and sign in again."></span></div></div>
+          <div class="item"><div class="grow"><span data-i18n="Quit EDM"></span>
+            <span class="caption" data-i18n="Stops EDM until it is started again: browsers download files themselves meanwhile."></span></div>
+            <button class="btn" id="quitApp" data-i18n="Quit"></button></div>
         </div>
 
         <div class="section-title hidden updates-only" data-i18n="Updates"></div>
@@ -120,7 +125,7 @@
       <!-- Browser extensions -->
       <section class="page" id="page-browser">
         <h1 data-i18n="Browser Extensions"></h1>
-        <p class="caption" style="margin:0 2px" data-i18n="The guided setup walks you through each installed browser one at a time: Google Chrome, Microsoft Edge and Brave load the extension from a folder, Mozilla Firefox as a temporary add-on."></p>
+        <p class="caption" style="margin:0 2px" data-i18n="The guided setup walks you through each installed browser one at a time: Chromium browsers (Chrome, Chromium, Edge, Brave, Vivaldi) load the extension from a folder, Firefox and Zen install the add-on signed by Mozilla."></p>
         <div class="row" style="margin:14px 0 12px">
           <button class="btn primary" id="openWizard"></button>
           <button class="btn" id="refreshBrowsers" data-i18n="Refresh Status"></button>

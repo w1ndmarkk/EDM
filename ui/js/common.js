@@ -9,9 +9,12 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 // ---------- i18n (English strings are the keys; Turkish comes from i18n/tr.json) ----------
 let LANG = 'en';
+// "windows" or "linux" (from the app): a few words differ (file manager, startup, trash).
+let PLATFORM = 'windows';
 let TR = {};
 
-async function initI18n(lang) {
+async function initI18n(lang, platform) {
+  if (platform) PLATFORM = platform;
   LANG = lang === 'tr' ? 'tr' : 'en';
   document.documentElement.lang = LANG;
   if (LANG === 'tr') {
